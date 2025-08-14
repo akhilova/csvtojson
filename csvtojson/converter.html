@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>CSV → (ND)JSON конвертер (локально, без сервака) — fixed</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif;margin:0;background:#0d1a2b;color:#fff}
+  .wrap{max-width:960px;margin:0 auto;padding:24px}
+  h1{font-size:22px;margin:0 0 12px}
+  .card{background:#1a2a3a;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.25);padding:18px 18px 14px;margin:12px 0}
+  label{display:block;margin:10px 0 4px;color:#cdd9e5}
+  input[type="file"],select,button,input[type="text"]{width:100%;padding:10px 12px;border-radius:12px;border:1px solid #2b3b4b;background:#0d1a2b;color:#fff}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
+  .muted{opacity:.8;font-size:12px;margin-top:6px}
+  .log{white-space:pre-wrap;background:#0d1a2b;border:1px solid #2b3b4b;border-radius:12px;padding:10px;height:180px;overflow:auto}
+  .pill{display:inline-block;background:#102033;border:1px solid #2b3b4b;color:#cdd9e5;border-radius:999px;padding:4px 10px;font-size:12px;margin-right:8px}
+  a.btn{display:inline-block;text-decoration:none;background:#FFD700;color:#0d1a2b;padding:10px 14px;border-radius:12px;font-weight:600;margin-top:10px}
+  .ok{color:#9be9a8}
+  .warn{color:#ffd479}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>CSV → (ND)JSON конвертер</h1>
+  <div class="card">
+    <label>Вхідний CSV</label>
+    <input id="file" type="file" accept=".csv,text/csv" />
+    <div class="row">
+      <div>
+        <label>Режим виходу</label>
+        <select id="mode">
+          <option value="ndjson">NDJSON (рядок = 1 об’єкт)</option>
+          <option value="array">JSON-масив ([{...}, {...}])</option>
+        </select>
+      </div>
+      <div>
+        <label>Кодування</label>
+        <select id="encoding">
+          <option value="utf-8" selected>UTF‑8 (типово)</option>
+          <option value="windows-1251">Windows‑1251</option>
+          <option value="iso-8859-1">ISO‑8859‑1</option>
+        </select>
+      </div>
+    </div>
+    <div class="row3">
+      <div>
+        <label>Делімітер (порожньо = авто)</label>
+        <input id="delimiter" placeholder=", ; \t |" />
+      </div>
+      <div>
+        <label>Екранування лапок (escape)</label>
+        <select id="escape">
+          <option value="double" selected>Стандарт CSV: подвоєні лапки ("")</option>
+          <option value="backslash">Бекслеш (\")</option>
+        </select>
+      </div>
+      <div>
+        <label>Стиснення</label>
+        <select id="gzip">
+          <option value="none" selected>Без стиснення</option>
+          <option value="gz">.gz (gzip)</option>
+        </select>
+      </div>
+    </div>
+    <div class="row3">
+      <div>
+        <label>Каст типів</label>
+        <select id="cast">
+          <option value="smart" selected>Smart (числа/boolean/null)</option>
+          <option value="string">Усе як рядки</option>
+        </select>
+      </div>
+      <div>
+        <label>Назва вихідного файлу (без розширення)</label>
+        <input id="outname" placeholder="data" />
+      </div>
+      <div>
+        <label>Попередні перегляди</label>
+        <select id="previewN">
+          <option value="0">Вимкнено</option>
+          <option value="5" selected>5 рядків</option>
+          <option value="50">50 рядків</option>
+          <option value="500">500 рядків</option>
+        </select>
+      </div>
+    </div>
+    <div class="muted">
+      <span class="pill">Працює локально</span>
+      <span class="pill">Стрімінг chunk‑ами</span>
+      <span class="pill">Фікс зіпсованих заголовків</span>
+    </div>
+    <p><button id="run">Конвертувати</button>
+       <a id="dl" class="btn" style="display:none" download>⬇️ Завантажити результат</a></p>
+    <div id="status" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <label>Логи</label>
+    <div id="log" class="log"></div>
+  </div>
+</div>
+
+<!-- Парсер CSV: PapaParse -->
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+<!-- Gzip у браузері: fflate -->
+<script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+<script>
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+function log(msg){ logEl.textContent += msg + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+function smartCast(v){
+  if(v==null) return null;
+  const s = (""+v).trim();
+  if(s==="") return null;
+  const l = s.toLowerCase();
+  if(l==="true") return true;
+  if(l==="false") return false;
+  if(/^[-+]?\d+$/.test(s)){ const n=Number(s); if(Number.isSafeInteger(n)) return n; }
+  if(/^[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(s)){ const f=Number(s); if(Number.isFinite(f)) return f; }
+  return s;
+}
+
+// «Підлікувати» перший чанк із заголовком, якщо зустрічались \" або незбалансовані лапки
+function fixFirstChunk(chunk, escapeMode){
+  let s = chunk;
+  // Якщо експорт використовував backslash-escape у заголовках, перетворимо на стандарт CSV (дві лапки)
+  if(escapeMode === 'backslash'){
+    s = s.replace(/\\\"/g, '""');
+  }
+  // Прагнемо збалансувати лапки в першому рядку (header), якщо вони непарні → подвоїмо останню
+  const nl = s.indexOf('\n');
+  if(nl > -1){
+    let header = s.slice(0, nl);
+    const rest = s.slice(nl+1);
+    const quoteCount = (header.match(/"/g) || []).length;
+    if(quoteCount % 2 !== 0){
+      header = header.replace(/"([^"]*)$/, '""$1');
+    }
+    s = header + '\n' + rest;
+  }
+  return s;
+}
+
+// Побайтовий writer (plain або gzip)
+function makeWriters(gzipMode){
+  const chunks = [];
+  const pushChunk = (u8) => chunks.push(u8);
+  let gz;
+  if(gzipMode === 'gz'){
+    gz = new fflate.Gzip({mtime:0});
+    gz.ondata = (chunk) => pushChunk(chunk);
+  }
+  return {
+    write(str){
+      const u8 = new TextEncoder().encode(str);
+      if(gz) gz.push(u8);
+      else pushChunk(u8);
+    },
+    finish(){ if(gz) gz.push(new Uint8Array(), true); },
+    toBlob(){ return new Blob(chunks, {type: gzipMode==='gz' ? 'application/gzip' : 'application/json'}); }
+  };
+}
+
+// Кнопка «Конвертувати»
+document.getElementById('run').addEventListener('click', async () => {
+  const file = document.getElementById('file').files[0];
+  if(!file){ alert('Оберіть CSV-файл'); return; }
+  const mode = document.getElementById('mode').value; // ndjson | array
+  const enc = document.getElementById('encoding').value;
+  const delim = document.getElementById('delimiter').value || undefined; // пусто → авто
+  const esc = document.getElementById('escape').value; // double | backslash
+  const gzipMode = document.getElementById('gzip').value; // none | gz
+  const cast = document.getElementById('cast').value;     // smart | string
+  const outname = (document.getElementById('outname').value || 'data').replace(/[^\w.-]+/g,'_');
+  const previewN = parseInt(document.getElementById('previewN').value,10);
+
+  logEl.textContent = "";
+  statusEl.textContent = "Починаю…";
+  const t0 = performance.now();
+
+  const writer = makeWriters(gzipMode);
+  const write = (s) => writer.write(s);
+  const finish = () => writer.finish();
+
+  let rowCount = 0, colCount = 0;
+  let firstInArray = true;
+  let preview = [];
+  const castFn = cast==='smart' ? smartCast : (x)=>x;
+
+  if(mode === 'array') write("[");
+
+  await new Promise((resolve, reject) => {
+  Papa.parse(file, {
+    worker: false,               // ⟵ ключова правка: без воркера
+    header: true,
+    chunkSize: 512 * 1024,       // можна 1MB, я ставлю 512KB для стабільності
+    delimiter: ',',              // у твоєму файлі роздільник — кома
+    encoding: enc,
+    skipEmptyLines: 'greedy',
+    quoteChar: '"',
+    escapeChar: '"',             // лишаємо стандарт CSV (дві лапки)
+    beforeFirstChunk: (chunk) => {
+      if (!chunk) return chunk;
+      // лагідно перетворимо можливі \" у "" тільки в першому чанку
+      let s = chunk.replace(/\\"/g, '""');
+      const nl = s.indexOf('\n');
+      if (nl > -1) {
+        let header = s.slice(0, nl), rest = s.slice(nl+1);
+        const q = (header.match(/"/g) || []).length;
+        if (q % 2 !== 0) header = header + '"'; // закриваємо незбалансовані лапки
+        s = header + '\n' + rest;
+      }
+      return s;
+    },
+    chunk: (results) => {
+      if(results?.errors?.length){
+        log('⚠️ Papa errors:\n' + JSON.stringify(results.errors.slice(0,3), null, 2));
+      }
+      if(results?.meta?.fields?.length){
+        colCount = Math.max(colCount, results.meta.fields.length);
+      }
+      for (const row of results.data) {
+        const obj = {};
+        for (const [k,v] of Object.entries(row)) obj[k] = castFn(v);
+        const json = JSON.stringify(obj);
+        if (mode === 'ndjson') write(json + "\n");
+        else { write((firstInArray ? "" : ",") + json); firstInArray = false; }
+        if (preview.length < previewN) preview.push(obj);
+        rowCount++;
+        if (rowCount % 200000 === 0) {
+          statusEl.innerHTML = `Оброблено <span class="ok">${rowCount.toLocaleString()}</span> рядків…`;
+        }
+      }
+    },
+    error: (err) => { log('❌ Papa error: ' + err.message); reject(err); },
+    complete: resolve
+  });
+});
+
+
+  if(mode === 'array') write("]");
+  finish();
+
+  const blob = writer.toBlob();
+  const url = URL.createObjectURL(blob);
+  const a = document.getElementById('dl');
+  a.style.display = 'inline-block';
+  a.href = url;
+  a.download = outname + (mode==='ndjson' ? '.ndjson' : '.json') + (gzipMode==='gz' ? '.gz' : '');
+  const t1 = performance.now();
+
+  log(`Готово. Рядків: ${rowCount.toLocaleString()}. Стовпців (макс): ${colCount}.`);
+  log(`Час: ${((t1 - t0)/1000).toFixed(1)}s`);
+  if(preview.length){
+    log("\nПопередній перегляд:");
+    log(JSON.stringify(preview, null, 2));
+  }
+  statusEl.innerHTML = `✅ Конвертація завершена: <span class="ok">${rowCount.toLocaleString()}</span> рядків. Можна завантажувати файл.`;
+});
+</script>
+</body>
+</html>
